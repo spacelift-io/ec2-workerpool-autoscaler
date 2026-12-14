@@ -1,5 +1,10 @@
 version: 2
 
+before:
+  hooks:
+    - >-
+      sh -c 'printf "%s\n" "$1" > latest.txt' -- '{{ .Tag }}'
+
 builds:
   - main: ./cmd/lambda
     id: lambda
@@ -53,3 +58,5 @@ release:
   # Tags with a semver pre-release suffix (e.g. v2.7.0-rc.1) publish as GitHub
   # pre-releases: assets are downloadable, but excluded from /releases/latest.
   prerelease: auto
+  extra_files:
+    - glob: latest.txt
