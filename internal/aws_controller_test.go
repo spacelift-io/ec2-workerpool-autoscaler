@@ -313,6 +313,58 @@ func TestGetWorkerPool_WorkerPoolFound_ReturnsSortedAndFilteredWorkers(t *testin
 	require.Equal(t, "newer", workerPool.Workers[1].ID)
 }
 
+// A drained worker finishes its current run before it goes away. Its instance is
+// older than the grace period for stray instances here, but must stay alive.
+func TestScale_DrainedWorkerStillBusy_DoesNotKillInstance(t *testing.T) {
+	sut, mockAutoscaling, mockEC2, mockSpacelift := setupController()
+
+	mockSpacelift.On("Query", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) {
+			details := args.Get(1).(*internal.WorkerPoolDetails)
+			details.Pool = &internal.WorkerPool{
+				Workers: []internal.Worker{
+					testWorker(asgName, "i-draining", busy, drained),
+					testWorker(asgName, "i-idle"),
+				},
+			}
+		}).Return(nil)
+
+	mockAutoscaling.On("DescribeAutoScalingGroups", mock.Anything, mock.Anything, mock.Anything).
+		Return(&autoscaling.DescribeAutoScalingGroupsOutput{
+			AutoScalingGroups: []autoscalingtypes.AutoScalingGroup{{
+				AutoScalingGroupName: nullable(asgName),
+				MinSize:              nullable(int32(0)),
+				MaxSize:              nullable(int32(5)),
+				DesiredCapacity:      nullable(int32(2)),
+				Instances: []autoscalingtypes.Instance{
+					{InstanceId: nullable("i-draining"), LifecycleState: autoscalingtypes.LifecycleStateInService},
+					{InstanceId: nullable("i-idle"), LifecycleState: autoscalingtypes.LifecycleStateInService},
+				},
+			}},
+		}, nil)
+
+	mockEC2.On("DescribeInstances", mock.Anything, mock.Anything, mock.Anything).
+		Return(&ec2.DescribeInstancesOutput{
+			Reservations: []ec2types.Reservation{{
+				Instances: []ec2types.Instance{{
+					InstanceId: nullable("i-draining"),
+					LaunchTime: nullable(time.Now().Add(-time.Hour)),
+				}},
+			}},
+		}, nil).Maybe()
+
+	mockAutoscaling.On("TerminateInstanceInAutoScalingGroup", mock.Anything, mock.Anything, mock.Anything).
+		Return(&autoscaling.TerminateInstanceInAutoScalingGroupOutput{}, nil).Maybe()
+
+	err := internal.NewAutoScaler(sut, testLogger()).Scale(t.Context(), internal.RuntimeConfig{
+		AutoscalingMaxCreate: 1,
+		AutoscalingMaxKill:   1,
+	})
+
+	require.NoError(t, err)
+	mockAutoscaling.AssertNotCalled(t, "TerminateInstanceInAutoScalingGroup", mock.Anything, mock.Anything, mock.Anything)
+}
+
 func TestGetWorkerPool_LegacyMode_UsesWorkerPoolDetailsLegacy(t *testing.T) {
 	sut, _, _, mockSpacelift := setupController()
 	sut.ScaleDownDelayUseIdleTime = false

@@ -147,10 +147,12 @@ func (c *Controller) getWorkerPoolLegacy(ctx context.Context) (*WorkerPool, erro
 }
 
 // filterAndSortWorkers removes drained workers and sorts by creation time.
+// A drained worker that is still busy is kept: it finishes its current run, so
+// its instance must not be mistaken for a stray one.
 func (c *Controller) filterAndSortWorkers(pool *WorkerPool) {
 	idx := 0
 	for _, worker := range pool.Workers {
-		if !worker.Drained {
+		if !worker.Drained || worker.Busy {
 			pool.Workers[idx] = worker
 			idx++
 		}

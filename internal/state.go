@@ -19,7 +19,8 @@ type State struct {
 
 	inServiceInstanceIDs map[InstanceID]struct{}
 	workersByInstanceID  map[InstanceID]Worker
-	validWorkerCount     int // Number of workers with valid metadata
+	drainingInstanceIDs  map[InstanceID]struct{} // Drained workers finishing their current run
+	validWorkerCount     int                     // Number of workers with valid metadata
 	cfg                  RuntimeConfig
 }
 
@@ -32,6 +33,7 @@ type InstanceIdentifier interface {
 func NewState(workerPool *WorkerPool, asg *AutoScalingGroup, cfg RuntimeConfig, logger *slog.Logger, identifier InstanceIdentifier) (*State, error) {
 	workersByInstanceID := make(map[InstanceID]Worker)
 	inServiceInstanceIDs := make(map[InstanceID]struct{})
+	drainingInstanceIDs := make(map[InstanceID]struct{})
 	validWorkerCount := 0
 
 	// Validate the ASG.
@@ -53,6 +55,14 @@ func NewState(workerPool *WorkerPool, asg *AutoScalingGroup, cfg RuntimeConfig, 
 
 	for _, worker := range workerPool.Workers {
 		groupID, instanceID, err := identifier.InstanceIdentity(&worker)
+
+		// Drained workers don't take new runs, so they don't count as capacity.
+		if worker.Drained {
+			if err == nil {
+				drainingInstanceIDs[instanceID] = struct{}{}
+			}
+			continue
+		}
 
 		if err != nil {
 			logger.Warn("worker has invalid metadata, will treat as stray instance",
@@ -88,6 +98,7 @@ func NewState(workerPool *WorkerPool, asg *AutoScalingGroup, cfg RuntimeConfig, 
 		ASG:                  asg,
 		inServiceInstanceIDs: inServiceInstanceIDs,
 		workersByInstanceID:  workersByInstanceID,
+		drainingInstanceIDs:  drainingInstanceIDs,
 		validWorkerCount:     validWorkerCount,
 		cfg:                  cfg,
 	}, nil
@@ -144,10 +155,14 @@ func (s *State) ScalableWorkers() []Worker {
 }
 
 // StrayInstances returns a list of instance IDs that don't have a corresponding
-// worker in the worker pool.
+// worker in the worker pool. Instances of drained workers that still finish
+// their current run are not stray.
 func (s *State) StrayInstances() []string {
 	var res []string
 	for instanceID := range s.inServiceInstanceIDs {
+		if _, ok := s.drainingInstanceIDs[instanceID]; ok {
+			continue
+		}
 		if _, ok := s.workersByInstanceID[instanceID]; !ok {
 			res = append(res, string(instanceID))
 		}
