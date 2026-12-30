@@ -82,6 +82,8 @@ func (s AutoScaler) Scale(ctx context.Context, cfg RuntimeConfig) error {
 		targetUtilization = 100
 	}
 	expectedWithHeadroom := int(math.Ceil(float64(demand) * 100.0 / float64(targetUtilization)))
+	// Instances of drained workers stay until their run ends, on top of the demand.
+	expectedWithHeadroom += state.DrainingInstanceCount()
 	expectedMaxCapacity := expectedWithHeadroom + cfg.AutoscalingMaxCreate
 
 	// Only trigger if capacity is SIGNIFICANTLY higher than expected
@@ -95,6 +97,7 @@ func (s AutoScaler) Scale(ctx context.Context, cfg RuntimeConfig) error {
 		logger.Error("desired capacity is suspiciously high, possible cloud provider issue or external modification",
 			"desired_capacity", asg.DesiredCapacity,
 			"valid_workers", state.ValidWorkerCount(),
+			"draining_instances", state.DrainingInstanceCount(),
 			"pending_runs", workerPool.PendingRuns,
 			"expected_max_capacity", expectedMaxCapacity,
 			"difference", asg.DesiredCapacity-expectedMaxCapacity,
@@ -166,6 +169,7 @@ func (s AutoScaler) Scale(ctx context.Context, cfg RuntimeConfig) error {
 		"asg_instances", len(asg.Instances),
 		"asg_desired_capacity", asg.DesiredCapacity,
 		"scaling_decision_comments", decision.Comments,
+		"draining_instances", state.DrainingInstanceCount(),
 		"spacelift_workers", len(workerPool.Workers),
 		"spacelift_pending_runs", workerPool.PendingRuns,
 	)

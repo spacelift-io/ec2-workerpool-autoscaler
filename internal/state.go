@@ -19,7 +19,8 @@ type State struct {
 
 	inServiceInstanceIDs map[InstanceID]struct{}
 	workersByInstanceID  map[InstanceID]Worker
-	validWorkerCount     int // Number of workers with valid metadata
+	drainingInstanceIDs  map[InstanceID]struct{} // Drained workers finishing their current run
+	validWorkerCount     int                     // Number of workers with valid metadata
 	cfg                  RuntimeConfig
 }
 
@@ -32,6 +33,7 @@ type InstanceIdentifier interface {
 func NewState(workerPool *WorkerPool, asg *AutoScalingGroup, cfg RuntimeConfig, logger *slog.Logger, identifier InstanceIdentifier) (*State, error) {
 	workersByInstanceID := make(map[InstanceID]Worker)
 	inServiceInstanceIDs := make(map[InstanceID]struct{})
+	drainingInstanceIDs := make(map[InstanceID]struct{})
 	validWorkerCount := 0
 
 	// Validate the ASG.
@@ -53,6 +55,14 @@ func NewState(workerPool *WorkerPool, asg *AutoScalingGroup, cfg RuntimeConfig, 
 
 	for _, worker := range workerPool.Workers {
 		groupID, instanceID, err := identifier.InstanceIdentity(&worker)
+
+		// Drained workers don't take new runs, so they don't count as capacity.
+		if worker.Drained {
+			if err == nil {
+				drainingInstanceIDs[instanceID] = struct{}{}
+			}
+			continue
+		}
 
 		if err != nil {
 			logger.Warn("worker has invalid metadata, will treat as stray instance",
@@ -88,6 +98,7 @@ func NewState(workerPool *WorkerPool, asg *AutoScalingGroup, cfg RuntimeConfig, 
 		ASG:                  asg,
 		inServiceInstanceIDs: inServiceInstanceIDs,
 		workersByInstanceID:  workersByInstanceID,
+		drainingInstanceIDs:  drainingInstanceIDs,
 		validWorkerCount:     validWorkerCount,
 		cfg:                  cfg,
 	}, nil
@@ -108,6 +119,18 @@ func (s *State) BusyWorkerCount() int {
 		}
 	}
 	return busy
+}
+
+// DrainingInstanceCount returns the number of in-service instances whose worker
+// is drained. They still count towards the desired capacity.
+func (s *State) DrainingInstanceCount() int {
+	draining := 0
+	for instanceID := range s.drainingInstanceIDs {
+		if _, ok := s.inServiceInstanceIDs[instanceID]; ok {
+			draining++
+		}
+	}
+	return draining
 }
 
 // ScalableWorkers returns a list of workers that are not currently busy.
@@ -157,7 +180,10 @@ func (s *State) StrayInstances() []string {
 }
 
 func (s *State) Decide(maxCreate, maxKill int) Decision {
-	if s.validWorkerCount != s.ASG.DesiredCapacity {
+	// Wait for booting instances and crashed workers to settle, otherwise the same
+	// demand would order new instances again and again. Draining instances are
+	// accounted for, so there is no need to wait until their run ends.
+	if s.validWorkerCount+s.DrainingInstanceCount() != s.ASG.DesiredCapacity {
 		return Decision{
 			ScalingDirection: ScalingDirectionNone,
 			Comments:         []string{"number of valid workers does not match the desired capacity of the ASG"},
@@ -212,7 +238,7 @@ func (s *State) Decide(maxCreate, maxKill int) Decision {
 }
 
 func (s *State) determineScaleUp(missingWorkers, maxCreate int) Decision {
-	if s.validWorkerCount >= s.ASG.MaxSize {
+	if s.ASG.DesiredCapacity >= s.ASG.MaxSize {
 		return Decision{
 			ScalingDirection: ScalingDirectionNone,
 			Comments:         []string{"autoscaling group is already at maximum size"},

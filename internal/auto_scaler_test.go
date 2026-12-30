@@ -3,6 +3,7 @@ package internal_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"log/slog"
 	"testing"
 
@@ -295,4 +296,52 @@ func TestAutoScalerDesiredCapacitySanityCheckNoResetWhenReasonable(t *testing.T)
 	// Verify that error logs do NOT contain the sanity check message
 	logOutput := buf.String()
 	require.NotContains(t, logOutput, "ASG desired capacity is suspiciously high")
+}
+
+func TestAutoScalerDesiredCapacitySanityCheckCountsDrainingInstances(t *testing.T) {
+	const asgName = "group"
+	tests := []struct {
+		name            string
+		desiredCapacity int
+		resetTo         int
+	}{
+		{"half of the pool drained is not suspicious", 30, 0},
+		{"reset keeps room for draining instances", 60, 30},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := new(MockController)
+			defer ctrl.AssertExpectations(t)
+			setupInstanceIdentityMock(ctrl)
+
+			var instanceIDs []string
+			pool := &internal.WorkerPool{}
+			for i := range 30 {
+				id := fmt.Sprintf("i-%d", i)
+				instanceIDs = append(instanceIDs, id)
+				if i < 15 {
+					pool.Workers = append(pool.Workers, testWorker(asgName, id, busy))
+				} else {
+					pool.Workers = append(pool.Workers, testWorker(asgName, id, busy, drained))
+				}
+			}
+
+			ctrl.On("GetWorkerPool", mock.Anything).Return(pool, nil)
+			ctrl.On("GetAutoscalingGroup", mock.Anything).Return(&internal.AutoScalingGroup{
+				Name:            asgName,
+				MaxSize:         100,
+				DesiredCapacity: tt.desiredCapacity,
+				Instances:       inService(instanceIDs...),
+			}, nil)
+			// Whether these instances are stray is not the point here.
+			ctrl.On("DescribeInstances", mock.Anything, mock.Anything).Return([]internal.Instance{}, nil).Maybe()
+			if tt.resetTo != 0 {
+				ctrl.On("ScaleUpASG", mock.Anything, tt.resetTo).Return(nil).Once()
+			}
+
+			err := internal.NewAutoScaler(ctrl, testLogger()).Scale(t.Context(), internal.RuntimeConfig{AutoscalingMaxCreate: 1})
+			require.NoError(t, err)
+		})
+	}
 }
