@@ -167,10 +167,14 @@ func (s *State) ScalableWorkers() []Worker {
 }
 
 // StrayInstances returns a list of instance IDs that don't have a corresponding
-// worker in the worker pool.
+// worker in the worker pool. Instances of drained workers that still finish
+// their current run are not stray.
 func (s *State) StrayInstances() []string {
 	var res []string
 	for instanceID := range s.inServiceInstanceIDs {
+		if _, ok := s.drainingInstanceIDs[instanceID]; ok {
+			continue
+		}
 		if _, ok := s.workersByInstanceID[instanceID]; !ok {
 			res = append(res, string(instanceID))
 		}
