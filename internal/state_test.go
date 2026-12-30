@@ -420,6 +420,104 @@ func TestDecide_CreatingInstancePreventsDoubleScaleUp(t *testing.T) {
 	require.ElementsMatch(t, []string{"number of valid workers does not match the desired capacity of the ASG"}, decision.Comments)
 }
 
+func TestDecide_DrainingInstance(t *testing.T) {
+	// 4 busy workers, and a drained one that finishes its current run. The
+	// drained one takes no new runs, so both pending runs need a new worker.
+	const asgName = "asg-name"
+	tests := []struct {
+		name      string
+		maxSize   int
+		direction internal.ScalingDirection
+		size      int
+	}{
+		{"does not block scale-up", 20, internal.ScalingDirectionUp, 2},
+		{"still counts towards the maximum size", 5, internal.ScalingDirectionNone, 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			asg := &internal.AutoScalingGroup{
+				Name:            asgName,
+				MinSize:         0,
+				MaxSize:         tt.maxSize,
+				DesiredCapacity: 5,
+				Instances:       inService("i-1", "i-2", "i-3", "i-4", "i-draining"),
+			}
+			workerPool := &internal.WorkerPool{
+				PendingRuns: 2,
+				Workers: []internal.Worker{
+					testWorker(asgName, "i-1", busy),
+					testWorker(asgName, "i-2", busy),
+					testWorker(asgName, "i-3", busy),
+					testWorker(asgName, "i-4", busy),
+					testWorker(asgName, "i-draining", busy, drained),
+				},
+			}
+
+			state, err := internal.NewState(workerPool, asg, internal.RuntimeConfig{}, testLogger(), testIdentifier)
+			require.NoError(t, err)
+
+			decision := state.Decide(10, 10)
+
+			require.Equal(t, tt.direction, decision.ScalingDirection)
+			require.Equal(t, tt.size, decision.ScalingSize)
+		})
+	}
+}
+
+func TestDecide_DrainingWhileAnotherInstanceBoots_NoScaling(t *testing.T) {
+	// The booting instance was ordered for the pending run already.
+	const asgName = "asg-name"
+	asg := &internal.AutoScalingGroup{
+		Name:            asgName,
+		MinSize:         0,
+		MaxSize:         20,
+		DesiredCapacity: 3,
+		Instances:       inService("i-1", "i-draining", "i-booting"),
+	}
+	workerPool := &internal.WorkerPool{
+		PendingRuns: 1,
+		Workers: []internal.Worker{
+			testWorker(asgName, "i-1", busy),
+			testWorker(asgName, "i-draining", busy, drained),
+		},
+	}
+
+	state, err := internal.NewState(workerPool, asg, internal.RuntimeConfig{}, testLogger(), testIdentifier)
+	require.NoError(t, err)
+
+	require.Equal(t, internal.ScalingDirectionNone, state.Decide(10, 10).ScalingDirection)
+}
+
+func TestDecide_DrainedWorkerOnTerminatingInstance_DoesNotBlockScaleUp(t *testing.T) {
+	// The terminating instance has left the desired capacity already, even if
+	// its worker still finishes a run.
+	const asgName = "asg-name"
+	asg := &internal.AutoScalingGroup{
+		Name:            asgName,
+		MinSize:         0,
+		MaxSize:         20,
+		DesiredCapacity: 1,
+		Instances: append(inService("i-1"),
+			internal.Instance{ID: "i-dying", LifecycleState: internal.LifecycleStateTerminating}),
+	}
+	workerPool := &internal.WorkerPool{
+		PendingRuns: 1,
+		Workers: []internal.Worker{
+			testWorker(asgName, "i-1", busy),
+			testWorker(asgName, "i-dying", busy, drained),
+		},
+	}
+
+	state, err := internal.NewState(workerPool, asg, internal.RuntimeConfig{}, testLogger(), testIdentifier)
+	require.NoError(t, err)
+
+	decision := state.Decide(10, 10)
+
+	require.Equal(t, internal.ScalingDirectionUp, decision.ScalingDirection)
+	require.Equal(t, 1, decision.ScalingSize)
+}
+
 func TestDecide_MixedStateTerminatingInstanceWithPendingRuns(t *testing.T) {
 	// Scenario: 2 workers active, 1 instance was scaled down and is terminating.
 	// Desired capacity already decremented to 2. New pending runs arrive.
@@ -1189,6 +1287,14 @@ func testWorker(asgName, instanceID string, opts ...func(*internal.Worker)) inte
 		opt(&w)
 	}
 	return w
+}
+
+func inService(instanceIDs ...string) []internal.Instance {
+	var out []internal.Instance
+	for _, id := range instanceIDs {
+		out = append(out, internal.Instance{ID: id, LifecycleState: internal.LifecycleStateInService})
+	}
+	return out
 }
 
 func busy(w *internal.Worker)    { w.Busy = true }
